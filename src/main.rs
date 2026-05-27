@@ -227,6 +227,92 @@ fn config_file(config_override: Option<&Path>) -> eyre::Result<PathBuf> {
    Ok(config_dir.join("config.toml"))
 }
 
+fn desktop_exec(app_id: &str) -> Option<String> {
+   if app_id.is_empty()
+      || app_id.contains('/')
+      || app_id.contains('\\')
+      || app_id.starts_with('.')
+   {
+      return None;
+   }
+
+   let filename = format!("{app_id}.desktop");
+
+   let mut search_dirs = Vec::new();
+
+   if let Some(data_home) = dirs::data_dir() {
+      search_dirs.push(data_home.join("applications"));
+      search_dirs.push(data_home.join("flatpak/exports/share/applications"));
+   }
+
+   let xdg_data_dirs =
+      std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".to_owned());
+   for dir in xdg_data_dirs.split(':').filter(|s| !s.is_empty()) {
+      search_dirs.push(PathBuf::from(dir).join("applications"));
+   }
+
+   search_dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+
+   for dir in search_dirs {
+      let path = dir.join(&filename);
+      if let Ok(contents) = fs::read_to_string(&path) {
+         if let Some(exec) = parse_desktop_exec(&contents) {
+            debug!("resolved {app_id} -> {exec} via {}", path.display());
+            return Some(exec);
+         }
+      }
+   }
+
+   None
+}
+
+fn parse_desktop_exec(contents: &str) -> Option<String> {
+   let mut in_desktop_entry = false;
+
+   for line in contents.lines() {
+      let line = line.trim();
+
+      if line == "[Desktop Entry]" {
+         in_desktop_entry = true;
+         continue;
+      }
+
+      if line.starts_with('[') {
+         if in_desktop_entry {
+            break;
+         }
+         continue;
+      }
+
+      if in_desktop_entry {
+         if let Some(value) = line.strip_prefix("Exec=") {
+            let stripped = strip_exec_field_codes(value);
+            return if stripped.is_empty() { None } else { Some(stripped) };
+         }
+      }
+   }
+
+   None
+}
+
+fn strip_exec_field_codes(exec: &str) -> String {
+   let mut out = String::with_capacity(exec.len());
+   let mut chars = exec.chars();
+
+   while let Some(c) = chars.next() {
+      if c == '%' {
+         match chars.next() {
+            Some('%') => out.push('%'),
+            _ => {},
+         }
+      } else {
+         out.push(c);
+      }
+   }
+
+   out.trim().to_owned()
+}
+
 fn find_workspace_for_window<'niri>(
    window: &Window,
    workspaces: &'niri [Workspace],
@@ -261,6 +347,7 @@ fn save_session(opts: &SaveOptions) -> eyre::Result<()> {
                .launch
                .get(app_id)
                .cloned()
+               .or_else(|| desktop_exec(app_id))
                .or_else(|| Some(app_id.clone()))
          });
 
@@ -303,7 +390,15 @@ fn spawn_and_move_window<'niri>(
    workspace_output: Option<&'niri str>,
    window_size: Option<(i32, i32)>,
 ) -> eyre::Result<()> {
-   let command = vec![launch_command.to_owned()];
+   let command: Vec<String> = launch_command
+      .split_whitespace()
+      .map(str::to_owned)
+      .collect();
+
+   if command.is_empty() {
+      warn!("empty launch command for app_id `{app_id}`, skipping");
+      return Ok(());
+   }
 
    let mut socket = Socket::connect().wrap_err("Failed to connect to Niri IPC socket")?;
 
@@ -417,23 +512,24 @@ fn restore_session(config: &Config, session_path: &Path) -> eyre::Result<()> {
    sorted_windows.sort_by_key(|w| (w.workspace_output, w.workspace_idx));
 
    for window in sorted_windows {
-      // Check if the launch command should be skipped
-      if let Some(ref launch_command) = window.launch_command {
-         if config.skip.apps.contains(launch_command) {
-            info!("skipping command: {launch_command}");
-            continue;
-         }
+      let Some(ref app_id) = window.app_id else {
+         continue;
+      };
 
-         if let Some(ref app_id) = window.app_id {
-            spawn_and_move_window(
-               launch_command,
-               app_id,
-               window.workspace_idx,
-               window.workspace_name,
-               window.workspace_output,
-               window.window_size,
-            )?;
-         }
+      if config.skip.apps.contains(app_id) {
+         info!("skipping app: {app_id}");
+         continue;
+      }
+
+      if let Some(ref launch_command) = window.launch_command {
+         spawn_and_move_window(
+            launch_command,
+            app_id,
+            window.workspace_idx,
+            window.workspace_name,
+            window.workspace_output,
+            window.window_size,
+         )?;
       }
    }
 
